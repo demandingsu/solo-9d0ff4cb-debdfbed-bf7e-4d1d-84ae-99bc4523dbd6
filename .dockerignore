@@ -1,0 +1,14 @@
+# 只排除拖慢构建上下文的大块头与运行时产物；
+# 保留 tests/、scripts/、README 等，避免影响任何基于镜像上下文的校验。
+.git
+.pyhome
+.venv
+.pylibs
+.pytest_cache
+**/__pycache__
+**/*.pyc
+*.db
+*.db-wal
+*.db-shm
+test-data
+.coverage

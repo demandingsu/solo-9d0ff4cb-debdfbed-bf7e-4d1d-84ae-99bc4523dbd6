@@ -9,8 +9,12 @@
   不重复推进。
 * 跳号请求 (last_line_no 大于该台当前进度) 一律 409 拒绝。
 * 已到稿尾时返回 status=no_line（不推进进度）；导演续稿后，用原请求即可领到新行。
-* 校对期间继续用原稿供词；换稿只在全部已领行的"行号+文字"一致时原子生效，
-  首处不符即返回该行号并退回整份新稿，原稿与各台进度不变。
+* 校对/比对新稿期间，两台提词器无需等待，仍可从**现役稿**领词并把进度落库；
+  重型比对在状态锁之外完成。新稿生效前会在短事务内按两台**最新进度**复核一遍，
+  因此"校对中刚领的行"也会按现役稿的行号与原文接受校验。
+* 换稿只在全部已领行的"行号+文字"一致时原子生效，
+  首处不符即返回该行号并退回整份新稿，现役稿、version 与各台进度（含校对期间
+  刚推进的进度）原样保留。
 * 全部状态保存在 SQLite，重启后沿用当前稿与各台进度。
 """
 
@@ -19,8 +23,9 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+import time
 from contextlib import asynccontextmanager, contextmanager
-from typing import Iterator, Literal
+from typing import Any, Iterator, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Path
 from fastapi.responses import JSONResponse
@@ -29,8 +34,15 @@ from pydantic import BaseModel, Field, field_validator
 DB_PATH = os.environ.get("PROMPTER_DB", "/data/prompter.db")
 PROMPTER_IDS = (1, 2)
 
-# 同一进程内对写事务串行化，保证领词/换稿的读-改-写原子性。
+# 校对比对开始前的额外等待（秒），仅用于并发/端到端测试中稳定复现
+# "比对尚未结束、提词器正在领词"的时间窗；生产环境保持 0。
+COMPARE_DELAY_SECONDS = float(os.environ.get("PROMPTER_COMPARE_DELAY_SECONDS", "0") or "0")
+
+# _state_lock 只把"领词读-改-写"与"换稿最后复核+原子替换"这两类短临界区串行化，
+# 不覆盖漫长的整稿比对，因此校对长稿不会阻塞提词器领词。
 _state_lock = threading.RLock()
+# 同一时刻只允许一份新稿走"比对 -> 生效"流程（导演侧串行），不阻塞领词。
+_submit_lock = threading.Lock()
 
 
 # --------------------------------------------------------------------------- #
@@ -281,6 +293,53 @@ def get_script_info() -> ScriptInfoOut:
     return ScriptInfoOut(total_lines=total, version=version)
 
 
+def _max_progress(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("SELECT COALESCE(MAX(last_line_no), 0) AS m FROM prompters").fetchone()["m"])
+
+
+def _load_active_lines(
+    conn: sqlite3.Connection, upto: int, start: int = 1
+) -> dict[int, str | None]:
+    """读取现役稿在 [start, upto] 区间内的行文字（一次查询，避免长稿逐行 SELECT）。"""
+    if upto < start:
+        return {}
+    rows = conn.execute(
+        "SELECT line_no, text FROM script_lines WHERE line_no BETWEEN ? AND ?",
+        (start, upto),
+    ).fetchall()
+    return {int(r["line_no"]): r["text"] for r in rows}
+
+
+def compare_taken_lines(
+    new_lines: dict[int, str],
+    active_lines: dict[int, str | None],
+    upto: int,
+    start: int = 1,
+) -> dict[str, Any] | None:
+    """把新稿与第 start..upto 行"已领行"比对。
+
+    返回 None 表示全部相符；否则返回可直接展开给 ``_reject`` 的 detail 参数，
+    其中 ``line_no`` 是区间内（也是全局）第一处不符的行号。
+    """
+    for line_no in range(start, upto + 1):
+        if line_no not in new_lines:
+            return {
+                "reason": "missing_taken_line",
+                "line_no": line_no,
+                "message": f"新稿缺少已被领取的行 {line_no}，整份新稿退回",
+            }
+        existing_text = active_lines.get(line_no)
+        if new_lines[line_no] != existing_text:
+            return {
+                "reason": "line_mismatch",
+                "line_no": line_no,
+                "message": f"第 {line_no} 行文字与已领取的原文不符，整份新稿退回",
+                "submitted_text": new_lines[line_no],
+                "existing_text": existing_text,
+            }
+    return None
+
+
 @app.post(
     "/api/script",
     status_code=200,
@@ -307,11 +366,20 @@ def submit_script(payload: ScriptSubmit) -> JSONResponse:
     """提交完整提词稿（首稿 / 校对新稿 / 稿尾续写均走此接口）。
 
     校验顺序：先结构（行号连续无重复），再与所有提词器已领行逐行比对；
-    首处不符即退回整份新稿，原稿继续供词。全部通过后原子替换稿件。
+    首处不符即退回整份新稿，现役稿继续供词。
+
+    并发设计（修复"长稿校对期间提词器干等"）：
+
+    1. 结构校验后先取两台最大进度 ``base_max``，在 ``_state_lock`` **之外**
+       完成 1..base_max 的重型比对。这段时间领词接口照常从现役稿读行、落库。
+    2. 全部相符后进入很短的 ``_state_lock`` 临界区，按两台**最新进度**
+       ``current_max`` 复核 base_max+1..current_max —— 这些正是比对期间
+       "校对中刚领的行"。若有不符，报首处行号并退回，不换稿、不涨 version。
+    3. 复核通过后在同一 SQLite 事务内原子替换稿件并递增 ``version``。
     """
     submitted = payload.lines
 
-    # ---- 结构校验：1..N 连续，无重复，无缺号 ----
+    # ---- 结构校验：1..N 连续，无重复，无缺号（纯 CPU，无需加锁） ----
     seen: set[int] = set()
     for expected, item in enumerate(submitted, start=1):
         if item.line_no in seen:
@@ -333,40 +401,46 @@ def submit_script(payload: ScriptSubmit) -> JSONResponse:
 
     new_lines = {item.line_no: item.text for item in submitted}
 
-    with _state_lock, db() as conn:
-        # ---- 已领行兼容校验：任一台领过的行，行号与文字都必须保持 ----
-        progress_rows = conn.execute("SELECT MAX(last_line_no) AS m FROM prompters").fetchone()
-        max_taken = progress_rows["m"] or 0
-        for line_no in range(1, max_taken + 1):
-            if line_no not in new_lines:
-                return _reject(
-                    reason="missing_taken_line",
-                    line_no=line_no,
-                    message=f"新稿缺少已被领取的行 {line_no}，整份新稿退回",
-                )
-            existing = conn.execute(
-                "SELECT text FROM script_lines WHERE line_no=?", (line_no,)
-            ).fetchone()
-            existing_text = existing["text"] if existing is not None else None
-            if new_lines[line_no] != existing_text:
-                return _reject(
-                    reason="line_mismatch",
-                    line_no=line_no,
-                    message=f"第 {line_no} 行文字与已领取的原文不符，整份新稿退回",
-                    submitted_text=new_lines[line_no],
-                    existing_text=existing_text,
-                )
+    # 导演侧串行：同一时刻只有一份稿子在比对/生效；不阻塞提词器领词。
+    with _submit_lock:
+        # ---- 阶段一：锁外完成耗时的整稿比对（1..base_max） ----
+        with db() as conn:
+            base_max = _max_progress(conn)
+            active_lines = _load_active_lines(conn, base_max)
 
-        # ---- 全部通过：原子替换稿件并提升版本号 ----
-        version_row = conn.execute("SELECT value FROM meta WHERE key='version'").fetchone()
-        new_version = int(version_row["value"]) + 1
-        conn.execute("DELETE FROM script_lines")
-        conn.executemany(
-            "INSERT INTO script_lines(line_no, text) VALUES (?, ?)",
-            [(no, new_lines[no]) for no in sorted(new_lines)],
-        )
-        conn.execute("UPDATE meta SET value=? WHERE key='version'", (str(new_version),))
-        conn.commit()
+        if COMPARE_DELAY_SECONDS > 0:
+            # 测试/演练用：稳定留出"比对尚未结束"的时间窗。
+            time.sleep(COMPARE_DELAY_SECONDS)
+
+        problem = compare_taken_lines(new_lines, active_lines, base_max)
+        if problem is not None:
+            # 首处不符：直接退回。校对期间各台已推进的进度一律保留。
+            return _reject(**problem)
+
+        # ---- 阶段二：短临界区复核"校对中刚领的行"并原子换稿 ----
+        with _state_lock, db() as conn:
+            current_max = _max_progress(conn)
+
+            # _submit_lock 保证没有第二份稿子换过稿，1..base_max 的结论仍成立；
+            # 只需补查比对窗口内新推进到的行。整段通常只有寥寥数行。
+            if current_max > base_max:
+                fresh_lines = _load_active_lines(conn, current_max, start=base_max + 1)
+                problem = compare_taken_lines(
+                    new_lines, fresh_lines, current_max, start=base_max + 1
+                )
+                if problem is not None:
+                    return _reject(**problem)
+
+            # ---- 全部通过：原子替换稿件并提升版本号 ----
+            version_row = conn.execute("SELECT value FROM meta WHERE key='version'").fetchone()
+            new_version = int(version_row["value"]) + 1
+            conn.execute("DELETE FROM script_lines")
+            conn.executemany(
+                "INSERT INTO script_lines(line_no, text) VALUES (?, ?)",
+                [(no, new_lines[no]) for no in sorted(new_lines)],
+            )
+            conn.execute("UPDATE meta SET value=? WHERE key='version'", (str(new_version),))
+            conn.commit()
 
     return JSONResponse(
         status_code=200,
